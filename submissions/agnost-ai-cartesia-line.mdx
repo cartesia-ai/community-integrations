@@ -1,0 +1,162 @@
+---
+title: "Agnost AI + Cartesia Line"
+description: "Send every finished Cartesia Line call to Agnost AI to review transcripts, tool calls, and failure patterns"
+last_verified: "2026-12-07"
+
+# Contributor info (used for re-verification outreach and attribution)
+contributor: "Agnost AI"
+contributor_email: "shubham@agnost.ai"
+contributor_url: "https://agnost.ai"
+
+# Integration metadata
+cartesia_product: [line]
+developer: "Agnost AI"
+developer_website: "https://agnost.ai"
+developer_docs: "https://docs.agnost.ai/cartesia"
+---
+
+<Check>Last verified: 2026-12-07</Check>
+
+## Overview
+
+Attach [Agnost AI](https://docs.agnost.ai/cartesia) as the [post-call webhook](/agents/webhooks) of a [Cartesia Line](/line/sdk/agents) agent, and each finished call arrives in Agnost AI as a conversation with its transcript, tool calls, and call metadata. Agnost AI groups calls by caller and classifies them against patterns you define, such as "agent books a slot without confirming the time".
+
+## Prerequisites
+
+- Python 3.12 and [uv](https://docs.astral.sh/uv/)
+- A Cartesia account and API key (`CARTESIA_API_KEY`) from [Cartesia keys](https://play.cartesia.ai/keys)
+- The Cartesia CLI, installed and logged in as in the [Line quickstart](/line/start-building/quickstart)
+- An OpenAI API key (`OPENAI_API_KEY`) from the [OpenAI dashboard](https://platform.openai.com/api-keys), used by the example agent
+- An Agnost AI project: sign up at [app.agnost.ai](https://app.agnost.ai) and copy the **Project ID** from **Settings** > **General**
+
+## Installation
+
+```bash
+uv init --app --python 3.12 order-status-agent && cd order-status-agent
+uv add cartesia-line
+```
+
+## Quick start
+
+<Steps>
+  <Step title="Write the agent" titleSize="h3">
+    Create `main.py`. The agent looks up an order with a [loopback tool](/line/sdk/tools), so the call that reaches Agnost AI includes a tool call:
+
+    ```python
+    import os
+    from typing import Annotated
+
+    from line.llm_agent import LlmAgent, LlmConfig, end_call, loopback_tool
+    from line.voice_agent_app import AgentEnv, CallRequest, VoiceAgentApp
+
+    ORDERS = {
+        "4417": "shipped on Monday and arrives Thursday",
+        "5820": "being packed and ships tomorrow",
+    }
+
+
+    @loopback_tool
+    async def lookup_order(ctx, order_id: Annotated[str, "The order number the caller gives"]) -> str:
+        """Look up the shipping status of an order."""
+        status = ORDERS.get(order_id.strip())
+        return f"Order {order_id} is {status}." if status else f"No order found with number {order_id}."
+
+
+    async def get_agent(env: AgentEnv, call_request: CallRequest):
+        return LlmAgent(
+            model="openai/gpt-4o-mini",
+            api_key=os.environ["OPENAI_API_KEY"],
+            tools=[lookup_order, end_call],
+            config=LlmConfig(
+                system_prompt=(
+                    "You are the order status line for an online store. Ask for the order number, "
+                    "look it up, and read the status back in one sentence. Plain speech only."
+                ),
+                introduction="Hi, you've reached order status. What's your order number?",
+            ),
+        )
+
+
+    app = VoiceAgentApp(get_agent=get_agent)
+
+    if __name__ == "__main__":
+        app.run()
+    ```
+  </Step>
+
+  <Step title="Deploy the agent" titleSize="h3">
+    Create an agent linked to the project, deploy it, and give it the OpenAI key. Agent names take lowercase letters, numbers, hyphens, underscores, and periods:
+
+    ```bash
+    cartesia init --new order-status-agent
+    cartesia deploy
+    cartesia env set OPENAI_API_KEY="$OPENAI_API_KEY"
+    ```
+
+    `cartesia init` prints the agent's URL, which ends in its ID. Export the ID and your Agnost AI project ID:
+
+    ```bash
+    export AGENT_ID="agent_..."
+    export AGNOST_PROJECT_ID="your-agnost-project-id"
+    ```
+  </Step>
+
+  <Step title="Create the Agnost AI webhook" titleSize="h3">
+    Create a post-call webhook that points at your Agnost AI project with [Create Webhook](/api-reference/agents/webhooks/create):
+
+    ```bash
+    curl -X POST "https://api.cartesia.ai/v1/agents/webhooks" \
+      -H "X-API-Key: $CARTESIA_API_KEY" \
+      -H "Cartesia-Version: 2026-08-14" \
+      -H "Content-Type: application/json" \
+      -d "{
+        \"name\": \"Agnost AI\",
+        \"url\": \"https://api.agnost.ai/api/voice/v1/webhooks/cartesia?project_id=$AGNOST_PROJECT_ID\"
+      }"
+    ```
+
+    Export the `id` from the response:
+
+    ```bash
+    export WEBHOOK_ID="agent_webhook_..."
+    ```
+  </Step>
+
+  <Step title="Attach the webhook to the agent" titleSize="h3">
+    Set it as the agent's post-call webhook with the `webhook_id` field of [Update Agent](/api-reference/agents/agents/update):
+
+    ```bash
+    curl -X PATCH "https://api.cartesia.ai/agents/$AGENT_ID" \
+      -H "X-API-Key: $CARTESIA_API_KEY" \
+      -H "Cartesia-Version: 2026-08-14" \
+      -H "Content-Type: application/json" \
+      -d "{ \"webhook_id\": \"$WEBHOOK_ID\" }"
+    ```
+
+    Calls that start after this use the webhook. To do the same in the Playground, open the [Webhooks page](https://play.cartesia.ai/webhooks), create the webhook with the same URL, and attach it on the agent's **Webhook** card.
+  </Step>
+
+  <Step title="Place a call and open it in Agnost AI" titleSize="h3">
+    Open the agent in the [Playground](https://play.cartesia.ai/agents) and talk to it, or call a [phone number](/line/integrations/telephony/phone-numbers) assigned to it. Ask for order 4417, then say goodbye, and the agent ends the call.
+
+    Cartesia sends the `call_ended` event within 30 seconds of the call ending. In [Agnost AI](https://app.agnost.ai), open **Users**: the call shows the caller and agent turns, the `lookup_order` call with its arguments and result, and Cartesia's call details, such as end reason, direction, and duration, under **Metadata**.
+  </Step>
+</Steps>
+
+## Configuration
+
+The webhook URL takes these query parameters:
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `project_id` | `string` | Required | The Agnost AI project ID, a UUID. |
+| `agent_name` | `string` | The Cartesia agent name | The agent name shown in Agnost AI, URL-encoded. |
+
+Agnost AI groups calls by the `user_id` [dynamic variable](/agents/dynamic-variables) when the call has one. Without it, phone calls use the caller's number and Preview and WebSocket calls use the call ID.
+
+## Resources
+
+- [Agnost AI Cartesia guide](https://docs.agnost.ai/cartesia)
+- [Agnost AI patterns](https://docs.agnost.ai/using-patterns)
+- [Cartesia webhooks](/agents/webhooks)
+- [Cartesia Line quickstart](/line/start-building/quickstart)
