@@ -79,6 +79,7 @@ Use [Cartesia Sonic TTS](/build-with-cartesia/tts-models/latest) as the voice of
     import argparse
     import asyncio
     import os
+    import uuid
     from datetime import timedelta
 
     from dotenv import load_dotenv
@@ -120,7 +121,8 @@ Use [Cartesia Sonic TTS](/build-with-cartesia/tts-models/latest) as the voice of
     async def main() -> None:
         """Build the pipeline and run it until the user leaves the room."""
         url = os.environ["LIVEKIT_URL"]
-        room = os.getenv("LIVEKIT_ROOM_NAME", "ojin-cartesia-demo")
+        # `or` also covers an empty LIVEKIT_ROOM_NAME line in .env.
+        room = os.getenv("LIVEKIT_ROOM_NAME") or f"ojin-cartesia-{uuid.uuid4().hex[:8]}"
 
         transport = LiveKitTransport(
             url,
@@ -267,7 +269,7 @@ Use [Cartesia Sonic TTS](/build-with-cartesia/tts-models/latest) as the voice of
     uv run python ojin_cartesia_avatar.py
     ```
 
-    `--check` prints `environment ok` when all required variables are set, or `missing:` and the variable names. The agent then joins the room (default `ojin-cartesia-demo`) and waits. Join the same room from any LiveKit client, for example the [LiveKit Agents Playground](https://agents-playground.livekit.io), with a token for your own participant. The avatar greets you with a Sonic voice after you join.
+    `--check` prints `environment ok` when all required variables are set, or `missing:` and the variable names. The agent then joins the room (a unique `ojin-cartesia-` name per run, printed in the agent log) and waits. Join the same room from any LiveKit client, for example the [LiveKit Agents Playground](https://agents-playground.livekit.io), with a token for your own participant. The avatar greets you with a Sonic voice after you join.
   </Step>
 </Steps>
 
@@ -279,7 +281,7 @@ Use [Cartesia Sonic TTS](/build-with-cartesia/tts-models/latest) as the voice of
 | `model` | `string` | `"sonic-3.6"` | Sonic model, set in `CartesiaTTSService.Settings` |
 | `AUDIO_SAMPLE_RATE` | `int` | `24000` | PCM rate of Sonic output. Set the same value in `PipelineParams` and `WebRTCSettings` |
 | `OJIN_WS_URL` | `string` | `wss://models.ojin.ai/realtime` | Ojin realtime endpoint, passed to `OjinVideoSettings(ws_url=...)` |
-| `LIVEKIT_ROOM_NAME` | `string` | `"ojin-cartesia-demo"` | Room the bot and avatar join. Use a unique name on a shared LiveKit project |
+| `LIVEKIT_ROOM_NAME` | `string` | `ojin-cartesia-` plus 8 random characters | Room the bot and avatar join. Leave empty for a unique name per run |
 
 ## Resources
 
