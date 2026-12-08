@@ -1,0 +1,290 @@
+---
+title: "Ojin + Cartesia"
+description: "Drive an Ojin real-time avatar with Cartesia Sonic TTS in a Pipecat voice agent"
+last_verified: "2026-12-08"
+
+# Contributor info (used for re-verification outreach and attribution)
+contributor: "Ojin"
+contributor_email: "info@ojin.ai"
+contributor_url: "https://ojin.ai"
+
+# Integration metadata
+cartesia_product: [tts]
+developer: "Ojin"
+developer_website: "https://ojin.ai"
+developer_docs: "https://docs.pipecat.ai/api-reference/server/services/video/ojin"
+---
+
+<Check>Last verified: 2026-12-08</Check>
+
+## Overview
+
+Use [Cartesia Sonic TTS](/build-with-cartesia/tts-models/latest) as the voice of an [Ojin](https://docs.pipecat.ai/api-reference/server/services/video/ojin) avatar in a [Pipecat](/integrations/pipecat) voice agent. Pipecat streams Sonic audio to Ojin, which renders a lip-synced avatar and publishes video and audio into a [LiveKit](https://docs.livekit.io) room.
+
+## Prerequisites
+
+- Python 3.11+ and [uv](https://docs.astral.sh/uv/). Tested with `pipecat-ojin` 0.1.7 and `pipecat-ai` 1.18.0
+- A Cartesia API key (`CARTESIA_API_KEY`) from [play.cartesia.ai](https://play.cartesia.ai/keys)
+- An Ojin API key (`OJIN_API_KEY`) and avatar config ID (`OJIN_CONFIG_ID`) from [ojin.ai](https://ojin.ai)
+- A [Deepgram](https://developers.deepgram.com/docs) API key (`DEEPGRAM_API_KEY`) for speech-to-text, from [console.deepgram.com](https://console.deepgram.com)
+- A [Groq](https://console.groq.com/docs) API key (`GROQ_API_KEY`) for the LLM, from [console.groq.com/keys](https://console.groq.com/keys)
+- A [LiveKit Cloud](https://docs.livekit.io/home/cloud/) project from [cloud.livekit.io](https://cloud.livekit.io) (`LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`). Ojin joins the room over the internet, so a LiveKit server on `localhost` does not work
+
+## Quick start
+
+<Steps>
+  <Step title="Install the packages" titleSize="h3">
+    ```bash
+    uv init ojin-cartesia && cd ojin-cartesia
+    uv add pipecat-ojin "pipecat-ai[livekit,silero,deepgram,groq,cartesia]" python-dotenv
+    ```
+  </Step>
+
+  <Step title="Set environment variables" titleSize="h3">
+    Save this as `.env` and fill in the values. `OJIN_WS_URL` is optional. It overrides the Ojin realtime endpoint and defaults to `wss://models.ojin.ai/realtime`. The API key must be valid for the endpoint you use.
+
+    ```bash
+    OJIN_API_KEY=
+    OJIN_CONFIG_ID=
+    OJIN_WS_URL=
+
+    CARTESIA_API_KEY=
+    CARTESIA_VOICE_ID=
+
+    DEEPGRAM_API_KEY=
+    GROQ_API_KEY=
+
+    LIVEKIT_URL=wss://your-project.livekit.cloud
+    LIVEKIT_API_KEY=
+    LIVEKIT_API_SECRET=
+    LIVEKIT_ROOM_NAME=
+    ```
+  </Step>
+
+  <Step title="Save the agent" titleSize="h3">
+    Save this as `ojin_cartesia_avatar.py`. The `CartesiaTTSService` and `OjinVideoService` lines are the integration. The bot is a normal LiveKit participant that publishes nothing: Ojin publishes the avatar into the room as `ojin-avatar`.
+
+    ```python
+    """Pipecat voice agent: Cartesia Sonic TTS driving an Ojin avatar in a LiveKit room.
+
+    Pipeline:
+
+        transport.input() -> Deepgram STT -> user aggregator -> Groq LLM
+            -> Cartesia Sonic TTS -> OjinVideoService -> transport.output()
+
+    Ojin joins the LiveKit room as the ``ojin-avatar`` participant and publishes the
+    avatar video and lip-synced audio there. The bot only sends Sonic audio to Ojin.
+    """
+
+    import argparse
+    import asyncio
+    import os
+    from datetime import timedelta
+
+    from dotenv import load_dotenv
+    from livekit import api as livekit_api
+    from ojin import is_avatar_identity
+    from ojin.stv import WebRTCProvider, WebRTCSettings
+    from pipecat.audio.vad.silero import SileroVADAnalyzer
+    from pipecat.frames.frames import LLMRunFrame
+    from pipecat.pipeline.pipeline import Pipeline
+    from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+    from pipecat.processors.aggregators.llm_context import LLMContext
+    from pipecat.processors.aggregators.llm_response_universal import (
+        LLMContextAggregatorPair,
+        LLMUserAggregatorParams,
+    )
+    from pipecat.services.cartesia.tts import CartesiaTTSService
+    from pipecat.services.deepgram.stt import DeepgramSTTService
+    from pipecat.services.groq.llm import GroqLLMService
+    from pipecat.transports.livekit.transport import LiveKitParams, LiveKitTransport
+    from pipecat.workers.runner import WorkerRunner
+    from pipecat_ojin import OjinVideoService, OjinVideoSettings
+
+    load_dotenv(override=True)
+
+    # Sonic outputs 24 kHz PCM here; Ojin must be told the same rate.
+    AUDIO_SAMPLE_RATE = 24000
+    REQUIRED_ENV = [
+        "OJIN_API_KEY",
+        "OJIN_CONFIG_ID",
+        "CARTESIA_API_KEY",
+        "DEEPGRAM_API_KEY",
+        "GROQ_API_KEY",
+        "LIVEKIT_URL",
+        "LIVEKIT_API_KEY",
+        "LIVEKIT_API_SECRET",
+    ]
+
+
+    async def main() -> None:
+        """Build the pipeline and run it until the user leaves the room."""
+        url = os.environ["LIVEKIT_URL"]
+        room = os.getenv("LIVEKIT_ROOM_NAME", "ojin-cartesia-demo")
+
+        transport = LiveKitTransport(
+            url,
+            mint_token("pipecat-bot", room),
+            room,
+            params=LiveKitParams(audio_in_enabled=True, audio_out_enabled=False),
+        )
+
+        # The Cartesia call: Sonic speaks every reply, and its audio feeds the avatar.
+        tts = CartesiaTTSService(
+            api_key=os.environ["CARTESIA_API_KEY"],
+            settings=CartesiaTTSService.Settings(
+                model="sonic-3.6",
+                # `or` also covers an empty CARTESIA_VOICE_ID line in .env.
+                voice=os.getenv("CARTESIA_VOICE_ID")
+                or "a0e99841-438c-4a64-b679-ae501e7d6091",
+            ),
+        )
+
+        # Ojin joins the room as "ojin-avatar". A cold start can be slow, so the join
+        # timeout is long. OJIN_WS_URL optionally overrides the endpoint (wss://models.ojin.ai/realtime).
+        ojin_settings = (
+            {"ws_url": os.environ["OJIN_WS_URL"]} if os.getenv("OJIN_WS_URL") else {}
+        )
+        avatar = OjinVideoService(
+            OjinVideoSettings(
+                api_key=os.environ["OJIN_API_KEY"],
+                config_id=os.environ["OJIN_CONFIG_ID"],
+                webrtc=WebRTCSettings(
+                    provider=WebRTCProvider.LIVEKIT,
+                    room_url=url,
+                    token=mint_token("ojin-avatar", room, avatar=True),
+                    audio_sample_rate=AUDIO_SAMPLE_RATE,
+                    webrtc_join_timeout_s=90.0,
+                ),
+                **ojin_settings,
+            )
+        )
+
+        stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
+        llm = GroqLLMService(
+            api_key=os.environ["GROQ_API_KEY"],
+            settings=GroqLLMService.Settings(
+                model="openai/gpt-oss-20b",
+                system_instruction=(
+                    "You are a friendly assistant with a video avatar. Your replies "
+                    "are spoken aloud, so keep them short and natural and avoid "
+                    "emojis, lists or formatting."
+                ),
+            ),
+        )
+        # The first turn is a user message so the agent speaks before anyone talks.
+        context = LLMContext(
+            [{"role": "user", "content": "Greet me and ask how you can help."}]
+        )
+        user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+        )
+
+        pipeline = Pipeline(
+            [
+                transport.input(),
+                stt,
+                user_aggregator,
+                llm,
+                tts,
+                avatar,
+                transport.output(),
+                assistant_aggregator,
+            ]
+        )
+        worker = PipelineWorker(
+            pipeline,
+            params=PipelineParams(
+                audio_out_sample_rate=AUDIO_SAMPLE_RATE, allow_interruptions=True
+            ),
+        )
+
+        started = False
+
+        @transport.event_handler("on_audio_track_subscribed")
+        async def on_audio_track_subscribed(_transport, participant_id: str) -> None:
+            if is_avatar_identity(participant_id):
+                # Keep the bot from hearing the avatar's own voice.
+                await transport.mute_participant(participant_id)
+
+        @transport.event_handler("on_participant_connected")
+        async def on_participant_connected(_transport, participant_id: str) -> None:
+            nonlocal started
+            if not started and not is_avatar_identity(participant_id):
+                started = True
+                await worker.queue_frames([LLMRunFrame()])
+
+        @transport.event_handler("on_participant_disconnected")
+        async def on_participant_disconnected(
+            _transport, participant_id: str, *_args
+        ) -> None:
+            if not is_avatar_identity(participant_id):
+                await worker.cancel()
+
+        runner = WorkerRunner()
+        await runner.add_workers(worker)
+        await runner.run()
+
+
+    def mint_token(identity: str, room: str, *, avatar: bool = False) -> str:
+        """Create a one-hour LiveKit token. The avatar token can publish but not subscribe."""
+        grants = livekit_api.VideoGrants(
+            room_join=True,
+            room=room,
+            can_publish=True,
+            can_subscribe=not avatar,
+            can_publish_data=not avatar,
+        )
+        return (
+            livekit_api.AccessToken(
+                os.environ["LIVEKIT_API_KEY"], os.environ["LIVEKIT_API_SECRET"]
+            )
+            .with_identity(identity)
+            .with_grants(grants)
+            .with_ttl(timedelta(hours=1))
+            .to_jwt()
+        )
+
+
+    if __name__ == "__main__":
+        parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+        parser.add_argument(
+            "--check", action="store_true", help="verify environment variables and exit"
+        )
+        args = parser.parse_args()
+        if args.check:
+            missing = [name for name in REQUIRED_ENV if not os.getenv(name)]
+            print("missing: " + ", ".join(missing) if missing else "environment ok")
+            raise SystemExit(1 if missing else 0)
+        asyncio.run(main())
+    ```
+  </Step>
+
+  <Step title="Run the agent" titleSize="h3">
+    ```bash
+    uv run python ojin_cartesia_avatar.py --check
+    uv run python ojin_cartesia_avatar.py
+    ```
+
+    `--check` prints `environment ok` when all required variables are set, or `missing:` and the variable names. The agent then joins the room (default `ojin-cartesia-demo`) and waits. Join the same room from any LiveKit client, for example the [LiveKit Agents Playground](https://agents-playground.livekit.io), with a token for your own participant. The avatar greets you with a Sonic voice after you join.
+  </Step>
+</Steps>
+
+## Configuration
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `CARTESIA_VOICE_ID` | `string` | `"a0e99841-438c-4a64-b679-ae501e7d6091"` | Sonic voice ID. Choose one as described in [Choosing a voice](/build-with-cartesia/capability-guides/choosing-a-voice) |
+| `model` | `string` | `"sonic-3.6"` | Sonic model, set in `CartesiaTTSService.Settings` |
+| `AUDIO_SAMPLE_RATE` | `int` | `24000` | PCM rate of Sonic output. Set the same value in `PipelineParams` and `WebRTCSettings` |
+| `OJIN_WS_URL` | `string` | `wss://models.ojin.ai/realtime` | Ojin realtime endpoint, passed to `OjinVideoSettings(ws_url=...)` |
+| `LIVEKIT_ROOM_NAME` | `string` | `"ojin-cartesia-demo"` | Room the bot and avatar join. Use a unique name on a shared LiveKit project |
+
+## Resources
+
+- [Ojin Pipecat service reference](https://docs.pipecat.ai/api-reference/server/services/video/ojin)
+- [pipecat-ojin on GitHub](https://github.com/ojinai/pipecat-ojin) (BSD-2-Clause)
+- [Cartesia Pipecat integration](/integrations/pipecat)
+- [Cartesia TTS WebSocket API reference](/api-reference/tts/websocket)
+- Contributed and maintained by Ojin ([info@ojin.ai](mailto:info@ojin.ai))
