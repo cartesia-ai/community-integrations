@@ -55,6 +55,7 @@ The server creates one Klyvo session and one [Cartesia WebSocket session](/line/
 
     <script type="module">
       const avatar = document.querySelector("#avatar");
+      const talkButton = document.querySelector("#talk");
       let conversation = null;
 
       function hangUp() {
@@ -63,21 +64,29 @@ The server creates one Klyvo session and one [Cartesia WebSocket session](/line/
       }
 
       document.querySelector("#hang-up").onclick = hangUp;
-      document.querySelector("#talk").onclick = async () => {
+      talkButton.onclick = async () => {
         avatar.enableSound(); // inside the click: phones block audio otherwise
         hangUp();
-        const response = await fetch("/session", { method: "POST" });
-        if (!response.ok) throw new Error(`Session failed: ${response.status}`);
-        const { klyvo_session, cartesia_session } = await response.json();
+        talkButton.disabled = true; // one conversation at a time
+        try {
+          const response = await fetch("/session", { method: "POST" });
+          if (!response.ok) throw new Error(`Session failed: ${response.status}`);
+          const { klyvo_session, cartesia_session } = await response.json();
 
-        // The avatar session comes before the voice connection
-        avatar.setAttribute("session", klyvo_session);
-        conversation = KlyvoConnect.cartesia(avatar);
-        await conversation.start(cartesia_session, {
-          onmessage: (event) => {
-            if (event.type === "turn_ended") console.log(event.role, event.text);
-          },
-        });
+          // The avatar session comes before the voice connection
+          avatar.setAttribute("session", klyvo_session);
+          conversation = KlyvoConnect.cartesia(avatar);
+          await conversation.start(cartesia_session, {
+            onmessage: (event) => {
+              if (event.type === "turn_ended") console.log(event.role, event.text);
+            },
+          });
+        } catch (error) {
+          hangUp();
+          throw error;
+        } finally {
+          talkButton.disabled = false;
+        }
       };
     </script>
     ```
@@ -117,11 +126,12 @@ The server creates one Klyvo session and one [Cartesia WebSocket session](/line/
     # In production, call this only for signed-in users: each call starts a billed conversation
     @app.post("/session")
     def create_session():
+        cartesia_session = create_cartesia_session()
         avatar = klyvo_client.ready_made_avatars()[0]
         klyvo_session = klyvo_client.create_session(avatar.id, max_duration_s=600)
         return {
             "klyvo_session": klyvo_session.token,
-            "cartesia_session": create_cartesia_session(),
+            "cartesia_session": cartesia_session,
         }
 
 
@@ -162,7 +172,7 @@ Options of `conversation.start(cartesia_session, options)`:
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `onmessage` | `function` | — | Receives every server event, already parsed |
-| `onclose` | `function` | — | Receives the WebSocket close event |
+| `onclose` | `function` | — | Runs once when the conversation closes, with `code` and `reason` |
 | `output_delivery` | `string` | `"speaking_pace"` | Passed to `session_create` |
 
 ## Resources
