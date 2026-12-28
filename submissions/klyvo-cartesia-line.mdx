@@ -1,0 +1,183 @@
+---
+title: "Klyvo + Cartesia Line"
+description: "Give a Cartesia Line agent a real-time avatar on a web page with the Klyvo connector"
+last_verified: "2026-12-28"
+
+# Contributor info (used for re-verification outreach and attribution)
+contributor: "Klyvo"
+contributor_email: "contact@klyvo-ai.com"
+contributor_url: "https://klyvo-ai.com"
+
+# Integration metadata
+cartesia_product: [line]
+developer: "Klyvo"
+developer_website: "https://klyvo-ai.com"
+developer_docs: "https://klyvo-ai.com/integrations/cartesia/"
+---
+
+<Check>Last verified: 2026-12-28</Check>
+
+## Overview
+
+Use this integration to put a [Klyvo avatar](https://klyvo-ai.com/docs/) in front of a [Cartesia agent](/agents/introduction) on a web page. Your agent owns the instructions, tools, voice, and turn-taking; the Klyvo connector opens the microphone, connects the page to your agent, and plays the agent's audio through the avatar with lip sync.
+
+## Prerequisites
+
+- Cartesia agent with an `agent_id` ([create your first agent](/agents/introduction#create-your-first-agent))
+- Cartesia API key from [Cartesia keys](https://play.cartesia.ai/keys)
+- Klyvo API key from [app.klyvo-ai.com](https://app.klyvo-ai.com) (create it in **API keys**)
+- Python 3.10+
+
+## Quick start
+
+The server creates one Klyvo session and one [Cartesia WebSocket session](/line/integrations/websocket-api#connect-from-a-browser) per visitor, so both API keys stay out of the browser.
+
+<Steps>
+  <Step title="Install the packages and set the keys" titleSize="h3">
+    ```bash
+    pip install klyvo fastapi uvicorn requests
+    export KLYVO_API_KEY="your-klyvo-api-key"
+    export CARTESIA_API_KEY="your-cartesia-api-key"
+    export CARTESIA_AGENT_ID="your-cartesia-agent-id"
+    ```
+  </Step>
+
+  <Step title="Create the page" titleSize="h3">
+    Save this as `index.html`:
+
+    ```html
+    <!doctype html>
+    <meta charset="utf-8">
+    <script src="https://api.klyvo-ai.com/v1/player/klyvo-avatar.js"></script>
+    <script src="https://api.klyvo-ai.com/v1/player/klyvo-connect.js"></script>
+    <klyvo-avatar id="avatar" style="display: block; width: 480px; height: 480px"></klyvo-avatar>
+    <button id="talk">Talk</button> <button id="hang-up">Hang up</button>
+
+    <script type="module">
+      const avatar = document.querySelector("#avatar");
+      const talkButton = document.querySelector("#talk");
+      let conversation = null;
+
+      function hangUp() {
+        conversation?.stop(); // closes the agent connection, the microphone and the avatar
+        conversation = null;
+      }
+
+      document.querySelector("#hang-up").onclick = hangUp;
+      talkButton.onclick = async () => {
+        avatar.enableSound(); // inside the click: phones block audio otherwise
+        hangUp();
+        talkButton.disabled = true; // one conversation at a time
+        try {
+          const response = await fetch("/session", { method: "POST" });
+          if (!response.ok) throw new Error(`Session failed: ${response.status}`);
+          const { klyvo_session, cartesia_session } = await response.json();
+
+          // The avatar session comes before the voice connection
+          avatar.setAttribute("session", klyvo_session);
+          conversation = KlyvoConnect.cartesia(avatar);
+          await conversation.start(cartesia_session, {
+            onmessage: (event) => {
+              if (event.type === "turn_ended") console.log(event.role, event.text);
+            },
+          });
+        } catch (error) {
+          hangUp();
+          throw error;
+        } finally {
+          talkButton.disabled = false;
+        }
+      };
+    </script>
+    ```
+  </Step>
+
+  <Step title="Create the server" titleSize="h3">
+    Save this as `server.py`:
+
+    ```python
+    import os
+
+    import requests
+    from fastapi import FastAPI
+    from fastapi.responses import FileResponse
+    from klyvo import Klyvo
+
+    app = FastAPI()
+    klyvo_client = Klyvo()  # reads KLYVO_API_KEY
+
+
+    def create_cartesia_session():
+        agent_id = os.environ["CARTESIA_AGENT_ID"]
+        response = requests.post(
+            f"https://api.cartesia.ai/v1/agents/websocket/{agent_id}/sessions",
+            headers={
+                "X-API-Key": os.environ["CARTESIA_API_KEY"],
+                "Cartesia-Version": "2026-08-14",
+            },
+            json={},
+            timeout=20,
+        )
+        response.raise_for_status()
+        session = response.json()
+        return {"url": session["url"], "token": session["token"]}
+
+
+    # In production, call this only for signed-in users: each call starts a billed conversation
+    @app.post("/session")
+    def create_session():
+        cartesia_session = create_cartesia_session()
+        avatar = klyvo_client.ready_made_avatars()[0]
+        klyvo_session = klyvo_client.create_session(avatar.id, max_duration_s=600)
+        return {
+            "klyvo_session": klyvo_session.token,
+            "cartesia_session": cartesia_session,
+        }
+
+
+    @app.get("/")
+    def page():
+        return FileResponse("index.html")
+    ```
+  </Step>
+
+  <Step title="Run it" titleSize="h3">
+    ```bash
+    uvicorn server:app --port 8000
+    ```
+
+    Open [http://localhost:8000](http://localhost:8000), click **Talk**, allow the microphone, and speak. The avatar answers with your agent's voice, stops when you interrupt, and the browser console shows each finished turn.
+  </Step>
+</Steps>
+
+## Client tools
+
+`onmessage` receives every event of the connection. Answer your own [client tools](/agents/client-tools) with `conversation.send()`:
+
+```javascript
+conversation.send({
+  type: "client_tool_result",
+  tool_call_id: event.tool_call_id,
+  result: "2 items in cart",
+  is_error: false,
+});
+```
+
+The connector handles one client tool by itself: create `avatar_expression` in your agent, with `expects_response` set to `false`, and the model picks the avatar's facial expression. `conversation.tool` holds the definition.
+
+## Configuration
+
+Options of `conversation.start(cartesia_session, options)`:
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `onmessage` | `function` | — | Receives every server event, already parsed |
+| `onclose` | `function` | — | Runs once when the conversation closes, with `code` and `reason` |
+| `output_delivery` | `string` | `"speaking_pace"` | Passed to `session_create` |
+
+## Resources
+
+- [Klyvo + Cartesia guide](https://klyvo-ai.com/integrations/cartesia/)
+- [Klyvo web player reference](https://klyvo-ai.com/docs/player/)
+- [Cartesia WebSocket API](/line/integrations/websocket-api)
+- [Klyvo support](mailto:contact@klyvo-ai.com)
